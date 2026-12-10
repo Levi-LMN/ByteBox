@@ -1,4 +1,5 @@
-from flask import Flask, render_template, request, jsonify, send_file, url_for
+from flask import Flask, abort, redirect, render_template, request, jsonify, send_file, url_for
+from contextlib import closing
 import sqlite3
 from datetime import datetime
 import os
@@ -19,6 +20,7 @@ ALLOWED_EXTENSIONS = {
     # Coding Files
     'py', 'js', 'html', 'css', 'cpp', 'c', 'h', 'java', 'cs',
     'php', 'rb', 'swift', 'kt', 'go', 'rs', 'sql', 'sh',
+    'dll',
     # Web Development
     'json', 'xml', 'yaml', 'yml', 'md', 'jsx', 'tsx', 'vue',
     # Archives
@@ -67,7 +69,16 @@ def init_db():
                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
                       content TEXT,
                       page_type TEXT,
-                      last_updated TIMESTAMP)''')
+                      last_updated TIMESTAMP,
+                      title TEXT,
+                      expires_at INTEGER)''')
+        # Older notebooks lack tab titles and expiry timestamps.
+        c.execute('BEGIN IMMEDIATE')
+        note_columns = {column[1] for column in c.execute('PRAGMA table_info(notes)')}
+        if 'title' not in note_columns:
+            c.execute('ALTER TABLE notes ADD COLUMN title TEXT')
+        if 'expires_at' not in note_columns:
+            c.execute('ALTER TABLE notes ADD COLUMN expires_at INTEGER')
 
         c.execute('''CREATE TABLE IF NOT EXISTS files
                      (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -109,18 +120,21 @@ def get_file_size(file_path):
 
 
 # Note functions
-def save_note(content, page_type):
+def save_note(content, page_type, note_id=None):
     try:
         conn = get_db_connection()
         c = conn.cursor()
         current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-        c.execute('''UPDATE notes 
-                     SET content = ?, last_updated = ? 
-                     WHERE page_type = ?''',
-                  (content, current_time, page_type))
+        c.execute('''UPDATE notes
+                     SET content = ?, last_updated = ?
+                     WHERE page_type = ? AND (? IS NULL OR id = ?)
+                       AND (expires_at IS NULL OR expires_at > strftime('%s', 'now'))''',
+                  (content, current_time, page_type, note_id, note_id))
 
         if c.rowcount == 0:
+            if note_id is not None:
+                return False
             c.execute('''INSERT INTO notes (content, page_type, last_updated)
                          VALUES (?, ?, ?)''',
                       (content, page_type, current_time))
@@ -283,9 +297,68 @@ def index():
 
 
 @app.route('/notes')
-def notes():
-    content = get_note('notes')
-    return render_template('realtime.html', content=content)
+@app.route('/notes/<int:note_id>')
+def notes(note_id=None):
+    expires_at = None
+    with closing(get_db_connection()) as conn, conn:
+        conn.execute("DELETE FROM notes WHERE page_type = 'tab' AND expires_at <= strftime('%s', 'now')")
+        tabs = conn.execute("SELECT id, title FROM notes WHERE page_type = 'tab' ORDER BY id").fetchall()
+        if note_id is not None:
+            note = conn.execute(
+                "SELECT content, expires_at FROM notes WHERE page_type = 'tab' AND id = ?", (note_id,)
+            ).fetchone()
+    if note_id is None:
+        content = get_note('notes')
+    elif note is None:
+        return redirect(url_for('notes'))
+    else:
+        content, expires_at = note
+    return render_template('realtime.html', content=content or '', tabs=tabs,
+                           note_id=note_id, expires_at=expires_at)
+
+
+@app.route('/notes/new', methods=['POST'])
+def new_note():
+    with closing(get_db_connection()) as conn, conn:
+        note_id = conn.execute(
+            "INSERT INTO notes (content, page_type, last_updated) VALUES ('', 'tab', CURRENT_TIMESTAMP)"
+        ).lastrowid
+    return redirect(url_for('notes', note_id=note_id), code=303)
+
+
+@app.route('/notes/<int:note_id>/rename', methods=['POST'])
+def rename_note(note_id):
+    title = request.form.get('title', '').strip()
+    if not title or len(title) > 60:
+        return jsonify(status='error', message='Enter a title of 1–60 characters.'), 400
+    with closing(get_db_connection()) as conn, conn:
+        result = conn.execute("""UPDATE notes SET title = ? WHERE page_type = 'tab' AND id = ?
+                                 AND (expires_at IS NULL OR expires_at > strftime('%s', 'now'))""", (title, note_id))
+        if result.rowcount == 0:
+            abort(404)
+    return redirect(url_for('notes', note_id=note_id), code=303)
+
+
+@app.route('/notes/<int:note_id>/expiry', methods=['POST'])
+def set_note_expiry(note_id):
+    expiry = request.form.get('expiry')
+    if expiry not in ('two_hours', 'off'):
+        abort(400)
+    with closing(get_db_connection()) as conn, conn:
+        conn.execute("""UPDATE notes
+                        SET expires_at = CASE WHEN ? = 'two_hours'
+                            THEN COALESCE(expires_at, CAST(strftime('%s', 'now') AS INTEGER) + 7200)
+                            ELSE NULL END
+                        WHERE page_type = 'tab' AND id = ?
+                          AND (expires_at IS NULL OR expires_at > strftime('%s', 'now'))""", (expiry, note_id))
+    return redirect(url_for('notes', note_id=note_id), code=303)
+
+
+@app.route('/notes/<int:note_id>/delete', methods=['POST'])
+def delete_note(note_id):
+    with closing(get_db_connection()) as conn, conn:
+        conn.execute("DELETE FROM notes WHERE page_type = 'tab' AND id = ?", (note_id,))
+    return redirect(url_for('notes'), code=303)
 
 
 @app.route('/files')
@@ -299,9 +372,10 @@ def files():
 
 
 @app.route('/save_note', methods=['POST'])
-def save_notes():
+@app.route('/save_note/<int:note_id>', methods=['POST'])
+def save_notes(note_id=None):
     content = request.form.get('content', '')
-    if save_note(content, 'notes'):
+    if save_note(content, 'notes' if note_id is None else 'tab', note_id):
         return jsonify({'status': 'success'})
     return jsonify({'status': 'error', 'message': 'Failed to save note'}), 500
 

@@ -37,6 +37,45 @@
 
             <!-- Editor Card -->
             <div class="bg-white rounded-xl shadow-lg border border-gray-100">
+                <div id="noteTabs" class="flex items-center gap-2 border-b border-gray-200 px-3 py-2 text-sm">
+                    <nav aria-label="Shared notes" class="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
+                        <a href="{{ url_for('notes') }}" {% if note_id is none %}aria-current="page"{% endif %}
+                           class="shrink-0 rounded-lg px-3 py-3 text-gray-700 hover:bg-gray-50 aria-[current=page]:bg-blue-50 aria-[current=page]:text-blue-700">Main</a>
+                        {% for tab_id, title in tabs %}
+                        <a href="{{ url_for('notes', note_id=tab_id) }}" {% if note_id == tab_id %}aria-current="page"{% endif %}
+                           class="max-w-[9rem] shrink-0 truncate rounded-lg px-3 py-3 text-gray-700 hover:bg-gray-50 aria-[current=page]:bg-blue-50 aria-[current=page]:text-blue-700">{{ title or ('Note ' ~ tab_id) }}</a>
+                        {% endfor %}
+                    </nav>
+                    <form action="{{ url_for('new_note') }}" method="post" class="shrink-0">
+                        <button class="rounded-lg px-3 py-3 font-medium text-blue-700 hover:bg-blue-50">+ New note</button>
+                    </form>
+                </div>
+                {% if note_id is not none %}
+                <details id="noteActions" class="border-b border-gray-200 px-3 text-sm">
+                    <summary class="cursor-pointer py-3 text-gray-700">
+                        Note options
+                        {% if expires_at is not none %}
+                        <span class="ml-2 text-amber-700">Expires <time id="noteExpiry" data-timestamp="{{ expires_at }}"></time></span>
+                        {% endif %}
+                    </summary>
+                    <div class="flex flex-wrap items-center gap-2 pb-3">
+                        <form action="{{ url_for('rename_note', note_id=note_id) }}" method="post" class="flex min-w-0 gap-2">
+                            <input name="title" aria-label="Note name" placeholder="Note name" maxlength="60" required
+                                   class="min-w-0 rounded-lg border border-gray-300 px-3 py-2" />
+                            <button class="rounded-lg px-3 py-2 text-blue-700 hover:bg-blue-50">Rename</button>
+                        </form>
+                        <form action="{{ url_for('delete_note', note_id=note_id) }}" method="post" data-delete-note>
+                            <button class="rounded-lg px-3 py-2 text-red-700 hover:bg-red-50">Delete note</button>
+                        </form>
+                        <form action="{{ url_for('set_note_expiry', note_id=note_id) }}" method="post">
+                            <input type="hidden" name="expiry" value="{{ 'off' if expires_at is not none else 'two_hours' }}" />
+                            <button class="rounded-lg px-3 py-2 text-blue-700 hover:bg-blue-50">
+                                {{ 'Turn off expiry' if expires_at is not none else 'Delete after 2 hours' }}
+                            </button>
+                        </form>
+                    </div>
+                </details>
+                {% endif %}
                 <!-- Toolbar -->
                 <div class="border-b border-gray-200 p-3 flex flex-wrap gap-2">
                     <button type="button" onclick="formatText('bold')" class="p-2 hover:bg-gray-100 rounded transition-colors" title="Bold (Ctrl+B)">
@@ -164,17 +203,33 @@
 
 <script>
 let timeoutId;
+let statusTimeoutId;
+let pendingSave;
+let navigating = false;
 const editor = document.getElementById('editor');
+let savedContent = editor.innerHTML;
 const saveBtn = document.getElementById('saveBtn');
 const clearBtn = document.getElementById('clearBtn');
 const saveStatus = document.getElementById('saveStatus');
+const noteTabs = document.getElementById('noteTabs');
+const saveUrl = {{ url_for('save_notes', note_id=note_id)|tojson }};
+noteTabs.querySelector('[aria-current="page"]').scrollIntoView({ block: 'nearest', inline: 'nearest' });
+const expiryTime = document.getElementById('noteExpiry');
+if (expiryTime) {
+    const deadline = new Date(Number(expiryTime.dataset.timestamp) * 1000);
+    expiryTime.dateTime = deadline.toISOString();
+    expiryTime.textContent = new Intl.DateTimeFormat(undefined, {
+        dateStyle: 'medium', timeStyle: 'short'
+    }).format(deadline);
+}
 
 function showStatusMessage(message, bgColor = 'bg-gray-800') {
     saveStatus.textContent = message;
     saveStatus.classList.remove('opacity-0', 'translate-y-2', 'bg-red-500', 'bg-green-500', 'bg-blue-500', 'bg-yellow-500');
     saveStatus.classList.add(bgColor, 'opacity-100', 'translate-y-0');
 
-    setTimeout(() => {
+    clearTimeout(statusTimeoutId);
+    statusTimeoutId = setTimeout(() => {
         saveStatus.classList.remove('opacity-100', 'translate-y-0');
         saveStatus.classList.add('opacity-0', 'translate-y-2');
     }, 2000);
@@ -208,9 +263,7 @@ editor.addEventListener('keydown', (e) => {
 editor.addEventListener('input', () => {
     clearTimeout(timeoutId);
     showStatusMessage('Typing...', 'bg-blue-500');
-    timeoutId = setTimeout(() => {
-        saveNote();
-    }, 1200);
+    timeoutId = setTimeout(saveNote, 1200);
 });
 
 saveBtn.addEventListener('click', () => {
@@ -218,32 +271,70 @@ saveBtn.addEventListener('click', () => {
 });
 
 clearBtn.addEventListener('click', () => {
-    if (confirm('Are you sure you want to clear all notes? This cannot be undone.')) {
+    if (confirm('Clear this note? This cannot be undone.')) {
         editor.innerHTML = '';
         saveNote();
     }
 });
 
 function saveNote() {
-    showStatusMessage('Saving...', 'bg-yellow-500');
+    clearTimeout(timeoutId);
+    pendingSave ??= saveChanges().finally(() => { pendingSave = null; });
+    return pendingSave;
+}
 
-    fetch('/save_note', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'content=' + encodeURIComponent(editor.innerHTML)
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.status === 'success') {
-            showStatusMessage('Saved successfully', 'bg-green-500');
-        } else {
-            showStatusMessage('Error saving', 'bg-red-500');
+async function saveChanges() {
+    try {
+        while (editor.innerHTML !== savedContent) {
+            const content = editor.innerHTML;
+            showStatusMessage('Saving...', 'bg-yellow-500');
+            const response = await fetch(saveUrl, {
+                method: 'POST',
+                body: new URLSearchParams({ content })
+            });
+            if (!response.ok) throw new Error('Save failed');
+            savedContent = content;
         }
-    })
-    .catch(error => {
+        showStatusMessage('Saved successfully', 'bg-green-500');
+        return true;
+    } catch (error) {
         console.error('Error:', error);
         showStatusMessage('Error saving', 'bg-red-500');
-    });
+        return false;
+    }
 }
+
+async function leaveNote(navigate) {
+    if (navigating) return;
+    navigating = true;
+    if (await saveNote()) navigate();
+    navigating = false;
+}
+
+noteTabs.addEventListener('click', (event) => {
+    const tab = event.target.closest('a');
+    if (!tab || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    leaveNote(() => window.location.assign(tab.href));
+});
+
+noteTabs.addEventListener('submit', (event) => {
+    event.preventDefault();
+    leaveNote(() => event.target.submit());
+});
+
+document.getElementById('noteActions')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const form = event.target;
+    if (form.hasAttribute('data-delete-note') && !confirm('Delete this note? This cannot be undone.')) return;
+    leaveNote(() => form.submit());
+});
+
+window.addEventListener('beforeunload', (event) => {
+    if (editor.innerHTML !== savedContent || pendingSave) {
+        event.preventDefault();
+        event.returnValue = '';
+    }
+});
 </script>
 {% endblock %}
